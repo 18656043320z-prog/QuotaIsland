@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>QuotaIsland</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.community.QuotaIsland</string>
+	<key>CFBundleName</key>
+	<string>额度岛</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>4.11</string>
+	<key>CFBundleVersion</key>
+	<string>16</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>用于在暂存站显示你保存到桌面的新截图，或导入最近三张截图。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>用于读取你选中或拖入的文件，以及存放在文稿中的系统截图。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>用于保存你点按接收的微信文件与拖入的附件，或读取你保存到下载目录的截图。</string>
+</dict>
+</plist>

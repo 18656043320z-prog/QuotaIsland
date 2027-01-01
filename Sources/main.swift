@@ -1,0 +1,381 @@
+import AppKit
+import ApplicationServices
+
+final class IslandPanel:NSPanel{
+ var takesFocus=false
+ weak var detailView:Board?
+ weak var header:Peek?
+ private var headerDown=false
+ override var canBecomeKey:Bool{takesFocus}
+ override func constrainFrameRect(_ frameRect:NSRect,to screen:NSScreen?)->NSRect {frameRect}
+ override func sendEvent(_ e:NSEvent){
+  if e.type == .leftMouseDown,let header=header {
+   let p=header.convert(e.locationInWindow,from:nil)
+   // At the physical top edge the window coordinate can equal its height.
+   headerDown = p.x>=0 && p.x<header.bounds.width && p.y>=0 && p.y<header.bounds.height
+   if headerDown {header.action?();return}
+  }
+  if e.type == .leftMouseUp && headerDown {headerDown=false;return}
+  if e.type == .leftMouseDragged && headerDown {return}
+  if e.type == .keyDown && e.keyCode==53 { detailView?.cancelOperation(nil);return }
+  super.sendEvent(e)
+ }
+}
+func panelForIsland(_ w:CGFloat,_ h:CGFloat)->IslandPanel{
+ let p=IslandPanel(contentRect:R(x:0,y:0,width:w,height:h),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+ p.hasShadow=false;p.isOpaque=false;p.backgroundColor = .clear;p.hidesOnDeactivate=false
+ p.level=NSWindow.Level(rawValue:NSWindow.Level.statusBar.rawValue+2)
+ p.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary,.stationary,.ignoresCycle]
+ p.isReleasedWhenClosed=false;p.acceptsMouseMovedEvents=true;p.animationBehavior = .none
+ return p
+}
+let args=CommandLine.arguments
+let testing=false
+final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
+ let motion=IslandMotion()
+ let playback=DispatchQueue(label:"local.community.QuotaIsland.player",qos:.userInitiated)
+ var actionBusy=false
+ var reflow:Timer?
+ var playerHeight:CGFloat=0
+ var resetSoda:DispatchWorkItem?
+ let body=panelForIsland(265,32)
+ let shell=IslandContainer(),surface=NotchSurface(),viewport=IslandContainer()
+ let topEdge=NSView(frame:.zero)
+ let revealMask=CAGradientLayer()
+ var revealFade:CGFloat=0
+ var anchor=R(x:0,y:0,width:265,height:32)
+ var fullWidth:CGFloat{max(width,anchor.width-10)}
+ var coreHeight:CGFloat{height+playerHeight}
+ let tab=Peek(frame:R(x:0,y:0,width:265,height:32)),board=Board(frame:R(x:0,y:0,width:width,height:height))
+ let glass=NSVisualEffectView(frame:R(x:0,y:0,width:width,height:height))
+ var animate:Bool { !UserDefaults.standard.bool(forKey:"pauseKitty") }
+ let desk=DeskPanel(),widget=Overview(frame:R(origin:.zero,size:deskSize))
+ let blur=NSVisualEffectView(frame:R(origin:.zero,size:deskSize))
+ let shelf=ShelfView(frame:R(x:0,y:0,width:deskSize.width,height:shelfHeight))
+ let shelfBlur=NSVisualEffectView(frame:.zero)
+ var shelfShown:Bool{!UserDefaults.standard.bool(forKey:"hideShelf")}
+ let weather=WeatherView(frame:R(x:0,y:0,width:deskSize.width,height:weatherHeight))
+ let weatherBlur=NSVisualEffectView(frame:.zero)
+ var weatherShown:Bool{!UserDefaults.standard.bool(forKey:"hideWeather")}
+ var customGlass:Double?{(UserDefaults.standard.object(forKey:"deskDensity") as? Double).map{min(1,max(0,$0))}}
+ let strip=MusicStrip(frame:R(x:0,y:0,width:width,height:56))
+ var lastPage:Product{Product(rawValue:UserDefaults.standard.string(forKey:"lastPage") ?? "") ?? .gpt}
+ var deskShown:Bool{!UserDefaults.standard.bool(forKey:"hideOverview")}
+ var musicEnabled:Bool{!UserDefaults.standard.bool(forKey:"hideMusic")}
+ var polling=false
+ var inMenu=false
+ func applyGlass(){
+  let index=min(2,max(0,UserDefaults.standard.integer(forKey:"glassShade")))
+  widget.shade=index;weather.shade=index;shelf.shade=index;shelf.customGlass=customGlass;shelf.needsDisplay=true
+  widget.customGlass=customGlass;weather.customGlass=customGlass
+  let strength=customGlass.map{0.86*$0} ?? [0.28,0.08,0.68][index]
+  blur.alphaValue=strength;weatherBlur.alphaValue=strength;shelfBlur.alphaValue=strength
+  widget.needsDisplay=true;weather.needsDisplay=true
+ }
+ func layoutCards(){
+  shelf.setFrameSize(NSSize(width:deskSize.width,height:shelf.cardHeight))
+  let shelfSpace:CGFloat=shelfShown ? shelf.cardHeight+10:0
+  let gap=shelfSpace+(weatherShown ? weatherHeight+10:0)
+  shelfBlur.frame=shelf.frame
+  shelf.isHidden = !shelfShown;shelfBlur.isHidden = !shelfShown
+  weather.setFrameOrigin(NSPoint(x:0,y:shelfSpace))
+  let h=widget.contentHeight+gap
+  if desk.frame.height != h{
+   var r=desk.frame
+   r.origin.y=max(desk.screen?.visibleFrame.minY ?? 0,r.maxY-h)
+   r.size.height=h
+   desk.setFrame(r,display:false)
+  }
+  widget.frame=R(x:0,y:gap,width:deskSize.width,height:widget.contentHeight)
+  blur.frame=widget.frame;weatherBlur.frame=weather.frame
+  weather.isHidden = !weatherShown;weatherBlur.isHidden = !weatherShown
+  widget.needsDisplay=true
+ }
+ @objc func weatherOnWake(_ n:Notification){refreshDesktop()}
+ func refreshDesktop(){
+  shelf.live(deskShown && shelfShown)
+  if deskShown && weatherShown {weather.feed.refresh()}else{weather.feed.pause()}
+ }
+ func desktop(){
+  let host=NSView(frame:widget.frame)
+  for layer in [blur,weatherBlur,shelfBlur] {
+   layer.material = .hudWindow;layer.blendingMode = .behindWindow;layer.state = .active
+   layer.wantsLayer=true;layer.layer?.cornerRadius=23;layer.layer?.masksToBounds=true
+   host.addSubview(layer)
+  }
+  host.addSubview(widget);host.addSubview(weather);host.addSubview(shelf);desk.contentView=host
+  shelf.resized={[weak self] in self?.layoutCards()};shelf.install();shelf.hide={[weak self] in self?.toggleShelf()}
+  weather.install()
+  widget.board=board;widget.open={[weak self] p in self?.show(p)}
+  widget.memoryAction={[weak self] p in
+   guard let self=self else{return}
+   self.tab.respond();self.resetSoda?.cancel();self.board.allowsImport=true
+   self.board.openMemory(p)
+   if !self.motion.open{self.transition(true)}else{self.body.makeKeyAndOrderFront(nil)}
+   self.checkSong()
+  }
+  widget.onRefresh={[weak self] in self?.board.refresh()}
+  board.onUpdate={[weak self] in self?.layoutCards()}
+  applyGlass();layoutCards();desk.place();desk.delegate=self
+ }
+ func music(_ song:Song?){
+  let current=musicEnabled && song?.playing==true ? song:nil
+  if current==nil && strip.song==nil{return}
+  let old=strip.wantedHeight
+  strip.song=current;strip.isHidden=current==nil
+  tab.setMusic(current?.playing==true)
+  if old != strip.wantedHeight {
+   board.needsDisplay=true;updatePlayerSize()
+  }
+ }
+ func revealPlayer(){
+  guard let track=strip.song else{return}
+  if track.source=="汽水音乐" && !AXIsProcessTrusted(){
+   let key=kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+   _=AXIsProcessTrustedWithOptions([key:true] as CFDictionary)
+   strip.notice("在辅助功能中允许额度岛")
+   return
+  }
+  let ids=["汽水音乐":SodaPlayer.id,"Apple Music":"com.apple.Music","Spotify":"com.spotify.client","QQ音乐":"com.tencent.QQMusic","网易云音乐":"com.netease.163music"]
+  if let id=ids[track.source],let app=NSWorkspace.shared.urlForApplication(withBundleIdentifier:id){NSWorkspace.shared.open(app)}
+ }
+ func controlPlayer(_ key:MusicAction){
+  guard !testing,let track=strip.song,!actionBusy else{return}
+  actionBusy=true
+  playback.async {
+   let direct=track.source=="汽水音乐" && SodaPlayer.shared.press(key)
+   let ok=direct || musicCommand(key,song:track)
+   DispatchQueue.main.async {
+    self.actionBusy=false
+    if !ok{self.strip.notice("未能控制，请点封面打开播放器");return}
+    DispatchQueue.main.asyncAfter(deadline:.now()+0.36){self.checkSong()}
+   }
+  }
+ }
+ func checkSong(){
+  guard !polling && musicEnabled && !testing else{return}
+  polling=true
+  let detail=motion.open
+  playback.async {
+   var s=nowPlaying()
+   if detail,let song=s,song.playing,song.source=="汽水音乐"{s=SodaPlayer.shared.read(song)}
+   let received=s
+   DispatchQueue.main.async {
+    self.polling=false
+    if self.motion.open != detail {self.checkSong();return}
+    self.music(received)
+    if detail,received?.playing==true,received?.source=="汽水音乐",!AXIsProcessTrusted(),!UserDefaults.standard.bool(forKey:"askedForSodaBar"){
+     UserDefaults.standard.set(true,forKey:"askedForSodaBar")
+     self.revealPlayer()
+    }
+   }
+  }
+ }
+ var ticks=0,weatherTicks=0
+ func layout(){
+  guard let s=NSScreen.screens.first(where:{$0.safeAreaInsets.top>0}) ?? NSScreen.main else{return}
+  let l=s.auxiliaryTopLeftArea,r=s.auxiliaryTopRightArea
+  let hasNotch=s.safeAreaInsets.top>0 && l != nil && r != nil
+  let x=hasNotch ? (l!.maxX+r!.minX)/2 : s.frame.midX
+  let gap=hasNotch ? r!.minX-l!.maxX:0
+  let w=gap+80
+  let h:CGFloat=hasNotch ? s.safeAreaInsets.top:25
+  let top=hasNotch ? s.frame.maxY:s.visibleFrame.maxY
+  let frame=R(x:floor(x-w/2),y:top-h,width:w,height:h)
+  anchor=frame
+  arrangeBody(motion.displayed)
+  tab.install(animate,preview:false)
+ }
+ func prepare(){
+  body.contentView=shell;body.detailView=board;body.header=tab;tab.toolTip=nil
+  tab.setAccessibilityRole(.button);tab.setAccessibilityLabel("展开或收起额度岛")
+  body.appearance=NSAppearance(named:.darkAqua);body.delegate=self
+  glass.material = .hudWindow;glass.blendingMode = .behindWindow;glass.state = .active
+  glass.wantsLayer=true
+  if let saved=UserDefaults.standard.object(forKey:"islandDensity") as? Double{surface.density=min(1,max(0,saved))}
+  topEdge.wantsLayer=true;topEdge.layer?.backgroundColor=NSColor.black.cgColor
+  shell.wantsLayer=true;shell.clipsToBounds=true
+  surface.wantsLayer=true;viewport.wantsLayer=true;viewport.clipsToBounds=true
+  revealMask.colors=[NSColor.black.cgColor,NSColor.clear.cgColor]
+  revealMask.endPoint=CGPoint(x:0.5,y:1)
+  for pane in [glass as NSView,viewport] {
+   pane.layer?.cornerCurve = .continuous
+   pane.layer?.maskedCorners=pane.isFlipped ? [.layerMinXMaxYCorner,.layerMaxXMaxYCorner]:[.layerMinXMinYCorner,.layerMaxXMinYCorner]
+   pane.layer?.masksToBounds=true
+  }
+  shell.addSubview(glass);shell.addSubview(surface);shell.addSubview(topEdge);shell.addSubview(viewport);shell.addSubview(tab)
+  strip.command={[weak self] key in self?.controlPlayer(key)}
+  strip.openPlayer={[weak self] in self?.revealPlayer()}
+  strip.isHidden=true;strip.install();viewport.addSubview(strip);viewport.addSubview(board);board.setup();desktop()
+  tab.action={[weak self] in self?.toggle()}
+  board.handler={[weak self] id in
+   guard let self=self else{return}
+   switch id{
+   case "open":
+    if let p=self.board.selected,p.manual{self.close();NSWorkspace.shared.open(URL(fileURLWithPath:"/Applications/"+p.appName+".app"))}
+   case "settings":self.settings()
+   case "enterMenu":self.inMenu=true
+   case "leaveMenu":self.inMenu=false
+   case "unpin":break
+   default:self.close()
+   }
+  }
+  layout()
+ }
+ @objc func adjustDensity(_ slider:NSSlider){
+  if slider.tag==13{
+   surface.density=slider.doubleValue
+   if !testing{UserDefaults.standard.set(slider.doubleValue,forKey:"islandDensity")}
+   surface.needsDisplay=true;glass.alphaValue=surface.blurStrength
+   return
+  }
+  UserDefaults.standard.set(slider.doubleValue,forKey:"deskDensity")
+  applyGlass()
+ }
+ func densityControl(island:Bool=false)->NSMenuItem{
+  let host=NSView(frame:R(x:0,y:0,width:222,height:42))
+  let label=NSTextField(labelWithString:island ? "刘海背景":"桌面背景")
+  label.font=NSFont.systemFont(ofSize:12,weight:.medium)
+  label.frame=R(x:16,y:12,width:60,height:18);host.addSubview(label)
+  let value=island ? Double(surface.density):(customGlass ?? [0.33,0.15,0.84][widget.shade])
+  let slider=NSSlider(value:value,minValue:0,maxValue:1,target:self,action:#selector(adjustDensity(_:)))
+  slider.tag=island ? 13:0
+  slider.frame=R(x:78,y:8,width:128,height:26);slider.isContinuous=true
+  slider.toolTip=island ? "向左更透明，向右更深。只调整展开后的刘海。":"向左更透明，向右更深。只调整桌面卡片的背景。"
+  slider.setAccessibilityLabel(label.stringValue+"浓度")
+  if island && surface.reduceTransparency {slider.isEnabled=false;slider.toolTip="已遵循系统的「降低透明度」设置。"}
+  host.addSubview(slider)
+  let item=NSMenuItem();item.view=host;return item
+ }
+ @objc func setMusicStyle(_ item:NSMenuItem){
+  guard MusicStrip.ProgressStyle.allCases.indices.contains(item.tag) else{return}
+  strip.style=MusicStrip.ProgressStyle.allCases[item.tag];strip.needsDisplay=true
+  if !testing{UserDefaults.standard.set(strip.style.rawValue,forKey:"progressStyle")}
+ }
+ func settings(){
+  let m=NSMenu()
+  for (id,s) in [(2,deskShown ? "隐藏桌面总览":"显示桌面总览"),(8,weatherShown ? "隐藏天气":"显示天气"),(9,shelfShown ? "隐藏暂存站":"显示暂存站"),(3,"重置桌面位置"),(4,"背景 · 轻透"),(5,"背景 · 更透明"),(6,"背景 · 深色"),(7,musicEnabled ? "隐藏正在播放":"显示正在播放"),(0,animate ? "暂停小猫动画":"恢复小猫动画"),(1,"退出额度岛")]{
+   if [4,7,1].contains(id){m.addItem(.separator())}
+   if id==4 {m.addItem(densityControl())}
+   if id==7 {
+    m.addItem(densityControl(island:true))
+    let styles=NSMenu()
+    for (index,style) in MusicStrip.ProgressStyle.allCases.enumerated(){
+     let choice=styles.addItem(withTitle:style.rawValue,action:#selector(setMusicStyle(_:)),keyEquivalent:"")
+     choice.tag=index;choice.target=self;choice.state=strip.style==style ? .on:.off
+    }
+    let item=m.addItem(withTitle:"音乐进度样式",action:nil,keyEquivalent:"")
+    item.submenu=styles
+   }
+   let it=m.addItem(withTitle:s,action:#selector(choice(_:)),keyEquivalent:"");it.target=self;it.tag=id;if customGlass==nil && id==widget.shade+4{it.state = .on}
+  }
+  inMenu=true;m.popUp(positioning:nil,at:NSPoint(x:246,y:335),in:board);inMenu=false
+ }
+ func toggleShelf(){
+  UserDefaults.standard.set(shelfShown,forKey:"hideShelf")
+  if shelfShown && !deskShown{UserDefaults.standard.set(false,forKey:"hideOverview");desk.orderFrontRegardless();board.refresh()}
+  layoutCards();refreshDesktop()
+ }
+ @objc func choice(_ sender:NSMenuItem){
+  switch sender.tag{
+  case 1:NSApp.terminate(nil);return
+  case 2:
+   UserDefaults.standard.set(deskShown,forKey:"hideOverview")
+   if deskShown{desk.orderFrontRegardless();board.refresh()}else{desk.orderOut(nil)}
+   refreshDesktop();return
+  case 3:desk.place(reset:true);widget.savePosition();UserDefaults.standard.set(false,forKey:"hideOverview");desk.orderFrontRegardless();board.refresh();refreshDesktop();return
+  case 9:toggleShelf();return
+  case 8:
+   UserDefaults.standard.set(weatherShown,forKey:"hideWeather")
+   if weatherShown && !deskShown{UserDefaults.standard.set(false,forKey:"hideOverview");desk.orderFrontRegardless();board.refresh()}
+   layoutCards();refreshDesktop();return
+  case 4...6:UserDefaults.standard.removeObject(forKey:"deskDensity");UserDefaults.standard.set(sender.tag-4,forKey:"glassShade");applyGlass();return
+  case 7:
+   UserDefaults.standard.set(musicEnabled,forKey:"hideMusic")
+   updateMediaCache(musicEnabled)
+   if musicEnabled{checkSong()}else{music(nil);playback.async{SodaPlayer.shared.reset()}}
+   return
+  default:break
+  }
+  UserDefaults.standard.set(animate,forKey:"pauseKitty");tab.install(animate)
+ }
+ func close(){
+  guard motion.open else{return}
+  board.pinned=false;board.hovered=NSPoint(x:-5,y:-5)
+  board.allowsImport=false;board.memory.pending=nil
+  transition(false)
+  resetSoda?.cancel()
+  let work=DispatchWorkItem{SodaPlayer.shared.reset()}
+  resetSoda=work;playback.asyncAfter(deadline:.now()+10,execute:work)
+ }
+ func toggle(){
+  if motion.open{close()}else{show(lastPage)}
+ }
+ func show(_ page:Product){
+  ticks=0;tab.respond();resetSoda?.cancel();board.memory.sampleHost()
+  if !testing{board.refresh()}
+  board.allowsImport=true;board.select(page)
+  if !motion.open {transition(true)}
+  else{body.makeKeyAndOrderFront(nil);body.makeFirstResponder(board)}
+  checkSong()
+ }
+ func windowDidMove(_ n:Notification){
+  if n.object as? NSWindow === desk && desk.isVisible{widget.savePosition()}
+ }
+ func windowDidResignKey(_ n:Notification){
+  guard n.object as? NSWindow === body,motion.open,!inMenu,!board.pinned else{return}
+  let pass=motion.generation
+  DispatchQueue.main.async{[weak self] in
+   guard let self=self,self.motion.generation==pass,!self.body.isKeyWindow,
+         self.motion.open,!self.inMenu,!self.board.pinned else{return}
+   self.close()
+  }
+ }
+ func applicationWillTerminate(_ n:Notification){shelf.live(false);playback.sync{SodaPlayer.shared.reset()}}
+ func applicationDidChangeScreenParameters(_ notification:Notification){layout();desk.place()}
+ func applicationDidFinishLaunching(_ n:Notification){
+  if !testing && NSRunningApplication.runningApplications(withBundleIdentifier:"local.community.QuotaIsland").count>1{NSApp.terminate(nil);return}
+  prepare()
+  body.orderFrontRegardless()
+  if !testing{
+   updateMediaCache(musicEnabled)
+   if deskShown{desk.orderFrontRegardless();board.refresh()}
+   NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(weatherOnWake(_:)),name:NSWorkspace.didWakeNotification,object:nil)
+   refreshDesktop();checkSong()
+  }
+  let t=Timer(timeInterval:1,repeats:true){[weak self] _ in
+   guard let self=self else{return}
+   self.ticks+=1
+   self.weatherTicks+=1
+   if self.weatherTicks>=60 {
+    self.weatherTicks=0
+    if self.desk.isVisible && self.weatherShown{self.weather.feed.refresh()}
+   }
+   if self.motion.open || self.ticks%3==0{self.checkSong()}
+   if self.motion.open && self.strip.song != nil{self.strip.needsDisplay=true}
+   if self.ticks%(self.motion.open ? 10:60)==0 && (self.motion.open || self.desk.isVisible){self.board.refresh()}
+   if self.motion.open && self.ticks%5==0 {
+    if self.board.memory.visible && self.board.memory.pending==nil && !self.inMenu && self.board.hovered.y < 95 {
+     self.board.memory.reload()
+    }else{
+     self.board.memory.sampleHost()
+     if self.board.memory.visible{self.board.needsDisplay=true}
+    }
+   }
+   if self.motion.open && !self.board.editing && !self.board.memory.visible && self.ticks%5==0{self.board.needsDisplay=true}
+  }
+  t.tolerance=0.18;RunLoop.main.add(t,forMode:.common)
+ }
+}
+if args.contains("--query-google"){
+ guard let result=AGQuota.query() else{print("Google usage unavailable");exit(1)}
+ print(result.rows.map{$0.label+" "+pct($0)})
+ UserDefaults.standard.synchronize();exit(0)
+}
+// Keep clipboard and screenshot monitoring opt-in on first launch.
+UserDefaults.standard.register(defaults:["pauseClipboardHistory":true,"pauseShots":true,"hideWeather":true])
+let app=NSApplication.shared
+app.setActivationPolicy(.accessory)
+let island=Island()
+app.delegate=island
+app.run()
