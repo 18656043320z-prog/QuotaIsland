@@ -3,8 +3,9 @@ import WebKit
 
 final class WeChatLink:NSObject,WKScriptMessageHandler,WKNavigationDelegate,WKDownloadDelegate {
  weak var shelf:ShelfView?
- private let world=WKContentWorld.world(name:"cn.island.transfers")
+ let world=WKContentWorld.world(name:"cn.island.transfers")
  let browser:WKWebView
+ var outgoing:SendRequest?
  var ready=false
  var status="正在载入微信官方扫码页…"
  var download:WKDownload?,destination:URL?
@@ -25,7 +26,7 @@ final class WeChatLink:NSObject,WKScriptMessageHandler,WKNavigationDelegate,WKDo
   super.init()
   browser.underPageBackgroundColor = .clear
   browser.wantsLayer=true;browser.layer?.cornerRadius=13;browser.layer?.masksToBounds=true
-  browser.navigationDelegate=self;browser.isHidden=true
+  browser.uiDelegate=self;browser.navigationDelegate=self;browser.isHidden=true
   user.add(self,contentWorld:world,name:"islandTransfers")
   user.addUserScript(WKUserScript(source:transferPageScript,injectionTime:.atDocumentEnd,forMainFrameOnly:true,in:world))
   shelf.addSubview(browser)
@@ -39,10 +40,10 @@ final class WeChatLink:NSObject,WKScriptMessageHandler,WKNavigationDelegate,WKDo
   timeOut=work;DispatchQueue.main.asyncAfter(deadline:.now()+50,execute:work)
  }
  func close(){
-  guard active else{return};active=false
+  guard active else{return};active=false;outgoing=nil
   timeOut?.cancel()
   download?.cancel{_ in};download=nil;pending=nil;destination=nil
-  browser.stopLoading();browser.navigationDelegate=nil
+  browser.uiDelegate=nil;browser.stopLoading();browser.navigationDelegate=nil
   browser.configuration.userContentController.removeScriptMessageHandler(forName:"islandTransfers",contentWorld:world)
   browser.removeFromSuperview()
   if let s=shelf {for e in s.store.entries where e.pendingKey != nil{s.store.erase(e)}}
@@ -71,7 +72,8 @@ final class WeChatLink:NSObject,WKScriptMessageHandler,WKNavigationDelegate,WKDo
   case "unavailable":error("微信当前不支持内嵌登录")
   case "ready":
    ready=true;timeOut?.cancel();browser.isHidden=true
-   s.resized?();s.notify("微信接收中")
+   s.resized?();s.notify("微信已连接");submitItem()
+  case "sendFailed":s.notify("微信发送失败")
   case "file","photo","text":
    guard ready,let key=data["key"] as? String,Int(key) != nil else{return}
    var content:ShelfContent

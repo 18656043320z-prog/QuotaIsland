@@ -11,9 +11,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>4.11</string>
+	<string>4.18</string>
 	<key>CFBundleVersion</key>
-	<string>16</string>
+	<string>24</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSDesktopFolderUsageDescription</key>
@@ -21,6 +21,8 @@
 	<key>NSDocumentsFolderUsageDescription</key>
 	<string>用于读取你选中或拖入的文件，以及存放在文稿中的系统截图。</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>用于保存你点按接收的微信文件与拖入的附件，或读取你保存到下载目录的截图。</string>
+	<string>用于保存你点按接收的微信文件、手机传入的文件与拖入的附件，或读取你保存到下载目录的截图。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>仅在你选择手机取件或传入时，允许同一 Wi-Fi 下的手机扫码下载所选文件或向暂存站发送内容。</string>
 </dict>
 </plist>

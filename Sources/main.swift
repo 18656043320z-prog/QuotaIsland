@@ -54,6 +54,10 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
  let shelf=ShelfView(frame:R(x:0,y:0,width:deskSize.width,height:shelfHeight))
  let shelfBlur=NSVisualEffectView(frame:.zero)
  var shelfShown:Bool{!UserDefaults.standard.bool(forKey:"hideShelf")}
+ let duet=DuetView(frame:R(x:0,y:0,width:deskSize.width,height:DuetView.ideal))
+ let duetBlur=NSVisualEffectView(frame:.zero)
+ var mockShow=false
+ var duetShown:Bool{testing ? mockShow:!UserDefaults.standard.bool(forKey:"hideDuet")}
  let weather=WeatherView(frame:R(x:0,y:0,width:deskSize.width,height:weatherHeight))
  let weatherBlur=NSVisualEffectView(frame:.zero)
  var weatherShown:Bool{!UserDefaults.standard.bool(forKey:"hideWeather")}
@@ -66,16 +70,24 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
  var inMenu=false
  func applyGlass(){
   let index=min(2,max(0,UserDefaults.standard.integer(forKey:"glassShade")))
+  duet.shade=index;duet.customGlass=customGlass;duet.needsDisplay=true
   widget.shade=index;weather.shade=index;shelf.shade=index;shelf.customGlass=customGlass;shelf.needsDisplay=true
   widget.customGlass=customGlass;weather.customGlass=customGlass
   let strength=customGlass.map{0.86*$0} ?? [0.28,0.08,0.68][index]
-  blur.alphaValue=strength;weatherBlur.alphaValue=strength;shelfBlur.alphaValue=strength
+  duetBlur.alphaValue=strength;blur.alphaValue=strength;weatherBlur.alphaValue=strength;shelfBlur.alphaValue=strength
   widget.needsDisplay=true;weather.needsDisplay=true
  }
  func layoutCards(){
   shelf.setFrameSize(NSSize(width:deskSize.width,height:shelf.cardHeight))
   let shelfSpace:CGFloat=shelfShown ? shelf.cardHeight+10:0
-  let gap=shelfSpace+(weatherShown ? weatherHeight+10:0)
+  let base=shelfSpace+(weatherShown ? weatherHeight+10:0)
+  let screen=desk.screen ?? NSScreen.main
+  let available=(screen?.visibleFrame.height ?? 920)-widget.contentHeight-base-10-22
+  let n=max(0,min(3,Int((available-79)/31)))
+  let duetHeight:CGFloat=n==0 ? 74:79+31*CGFloat(n)
+  let gap=base+(duetShown ? duetHeight+10:0)
+  duet.frame=R(x:0,y:base,width:deskSize.width,height:duetHeight)
+  duetBlur.frame=duet.frame;duetBlur.isHidden = !duetShown;duet.isHidden = !duetShown;duet.clampPage()
   shelfBlur.frame=shelf.frame
   shelf.isHidden = !shelfShown;shelfBlur.isHidden = !shelfShown
   weather.setFrameOrigin(NSPoint(x:0,y:shelfSpace))
@@ -93,18 +105,20 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
  }
  @objc func weatherOnWake(_ n:Notification){refreshDesktop()}
  func refreshDesktop(){
+  if deskShown && duetShown{duet.refresh(true)}else{duet.reset()}
   shelf.live(deskShown && shelfShown)
   if deskShown && weatherShown {weather.feed.refresh()}else{weather.feed.pause()}
  }
  func desktop(){
   let host=NSView(frame:widget.frame)
-  for layer in [blur,weatherBlur,shelfBlur] {
+  for layer in [blur,weatherBlur,shelfBlur,duetBlur] {
    layer.material = .hudWindow;layer.blendingMode = .behindWindow;layer.state = .active
    layer.wantsLayer=true;layer.layer?.cornerRadius=23;layer.layer?.masksToBounds=true
    host.addSubview(layer)
   }
-  host.addSubview(widget);host.addSubview(weather);host.addSubview(shelf);desk.contentView=host
+  host.addSubview(widget);host.addSubview(duet);host.addSubview(weather);host.addSubview(shelf);desk.contentView=host
   shelf.resized={[weak self] in self?.layoutCards()};shelf.install();shelf.hide={[weak self] in self?.toggleShelf()}
+  duet.install();duet.hideCard={[weak self] in self?.toggleDuet()}
   weather.install()
   widget.board=board;widget.open={[weak self] p in self?.show(p)}
   widget.memoryAction={[weak self] p in
@@ -254,7 +268,7 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
  }
  func settings(){
   let m=NSMenu()
-  for (id,s) in [(2,deskShown ? "隐藏桌面总览":"显示桌面总览"),(8,weatherShown ? "隐藏天气":"显示天气"),(9,shelfShown ? "隐藏暂存站":"显示暂存站"),(3,"重置桌面位置"),(4,"背景 · 轻透"),(5,"背景 · 更透明"),(6,"背景 · 深色"),(7,musicEnabled ? "隐藏正在播放":"显示正在播放"),(0,animate ? "暂停小猫动画":"恢复小猫动画"),(1,"退出额度岛")]{
+  for (id,s) in [(2,deskShown ? "隐藏桌面总览":"显示桌面总览"),(10,duetShown ? "隐藏 Duet 任务":"显示 Duet 任务"),(8,weatherShown ? "隐藏天气":"显示天气"),(9,shelfShown ? "隐藏暂存站":"显示暂存站"),(3,"重置桌面位置"),(4,"背景 · 轻透"),(5,"背景 · 更透明"),(6,"背景 · 深色"),(7,musicEnabled ? "隐藏正在播放":"显示正在播放"),(0,animate ? "暂停小猫动画":"恢复小猫动画"),(1,"退出额度岛")]{
    if [4,7,1].contains(id){m.addItem(.separator())}
    if id==4 {m.addItem(densityControl())}
    if id==7 {
@@ -271,6 +285,12 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   }
   inMenu=true;m.popUp(positioning:nil,at:NSPoint(x:246,y:335),in:board);inMenu=false
  }
+ func toggleDuet(){
+  if testing{mockShow.toggle()}else{UserDefaults.standard.set(duetShown,forKey:"hideDuet")}
+  if duetShown && !deskShown && !testing{UserDefaults.standard.set(false,forKey:"hideOverview");desk.orderFrontRegardless();board.refresh()}
+  layoutCards()
+  if !testing{refreshDesktop()}
+ }
  func toggleShelf(){
   UserDefaults.standard.set(shelfShown,forKey:"hideShelf")
   if shelfShown && !deskShown{UserDefaults.standard.set(false,forKey:"hideOverview");desk.orderFrontRegardless();board.refresh()}
@@ -284,6 +304,7 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
    if deskShown{desk.orderFrontRegardless();board.refresh()}else{desk.orderOut(nil)}
    refreshDesktop();return
   case 3:desk.place(reset:true);widget.savePosition();UserDefaults.standard.set(false,forKey:"hideOverview");desk.orderFrontRegardless();board.refresh();refreshDesktop();return
+  case 10:toggleDuet();return
   case 9:toggleShelf();return
   case 8:
    UserDefaults.standard.set(weatherShown,forKey:"hideWeather")
@@ -332,7 +353,7 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   }
  }
  func applicationWillTerminate(_ n:Notification){shelf.live(false);playback.sync{SodaPlayer.shared.reset()}}
- func applicationDidChangeScreenParameters(_ notification:Notification){layout();desk.place()}
+ func applicationDidChangeScreenParameters(_ notification:Notification){layout();layoutCards();desk.place()}
  func applicationDidFinishLaunching(_ n:Notification){
   if !testing && NSRunningApplication.runningApplications(withBundleIdentifier:"local.community.QuotaIsland").count>1{NSApp.terminate(nil);return}
   prepare()
@@ -347,6 +368,7 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
    guard let self=self else{return}
    self.ticks+=1
    self.weatherTicks+=1
+   if self.ticks%15==0 && self.desk.isVisible && self.duetShown {self.duet.refresh()}
    if self.weatherTicks>=60 {
     self.weatherTicks=0
     if self.desk.isVisible && self.weatherShown{self.weather.feed.refresh()}
@@ -372,8 +394,8 @@ if args.contains("--query-google"){
  print(result.rows.map{$0.label+" "+pct($0)})
  UserDefaults.standard.synchronize();exit(0)
 }
-// Keep clipboard and screenshot monitoring opt-in on first launch.
-UserDefaults.standard.register(defaults:["pauseClipboardHistory":true,"pauseShots":true,"hideWeather":true])
+// Only enable personal feeds after an explicit choice.
+UserDefaults.standard.register(defaults:["pauseClipboardHistory":true,"pauseShots":true,"hideWeather":true,"hideDuet":true])
 let app=NSApplication.shared
 app.setActivationPolicy(.accessory)
 let island=Island()
