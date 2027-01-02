@@ -15,6 +15,7 @@ struct Song: Equatable {
     var canSeek: Bool = false
     var speed: Double = 1
     var fraction:Double? = nil
+    var coverURL:URL? = nil
 
     func position(at date: Date) -> Double? {
         guard let elapsed, elapsed.isFinite, elapsed >= 0 else { return nil }
@@ -263,10 +264,25 @@ func musicCommand(_ action: MusicAction, song: Song) -> Bool {
 }
 
 /// This is invoked on the background queue at the app's existing polling cadence.
-func nowPlaying() -> Song? {
+func nowPlaying(expanded:Bool = false) -> Song? {
     let tags=PlaybackTags.current
     let sources=PlaybackSource.active()
-    guard let (source,match)=tags.match(sources) else{return nil}
+    guard let (source,match)=tags.match(sources) else{SodaFeed.shared.stop();return nil}
+    if source != "汽水音乐"{SodaFeed.shared.stop()}
+    // Minimized Electron windows can retain the previous title indefinitely.
+    if source=="汽水音乐",let item=SodaFeed.shared.current(){
+        if expanded,item.playing,AXIsProcessTrusted(),SodaPlayer.shared.visibleWindow(){
+            let details=SodaPlayer.shared.read(Song(title:"",artist:"",source:source,playing:true),expanded:true,fetchArtwork:false)
+            if details.title==item.title && details.artist==item.artist{
+                var enriched=item;enriched.lyric=details.lyric;return enriched
+            }
+        }
+        return item
+    }
+    if source=="汽水音乐", AXIsProcessTrusted() {
+        let live=SodaPlayer.shared.read(Song(title:"",artist:"",source:source,playing:true),expanded:expanded)
+        if !live.playing || !live.title.isEmpty {return live}
+    }
     if sources.count==1,let song=CurrentMedia.metadata(for:source,active:true,fallback:match){
         return song
     }

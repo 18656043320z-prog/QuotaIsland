@@ -69,7 +69,7 @@ final class MemoryPage{
   let stamp=version
   redraw()
   DispatchQueue.global(qos:.utility).async{[weak self] in
-   let reading=readAppFootprints()
+   let reading=autoreleasepool{readAppFootprints()}
    DispatchQueue.main.async{
     guard let self=self,self.version==stamp,self.visible else{return}
     self.busy=false
@@ -142,7 +142,9 @@ final class MemoryPage{
 }
 
 extension Board{
- var memoryTab:R{R(x:CGFloat(19+pages.count*53),y:10,width:89,height:31)}
+ var tabStep:CGFloat{pages.count>3 ? 43:53}
+ var cleaningTab:R{R(x:memoryTab.maxX+8,y:9,width:32,height:32)}
+ var memoryTab:R{R(x:19+CGFloat(pages.count)*tabStep,y:10,width:89,height:31)}
  func memoryTabDraw(){
   let r=memoryTab
   let over=hit(r,"memory")

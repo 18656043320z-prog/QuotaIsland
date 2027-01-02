@@ -124,9 +124,13 @@ final class DuetView:NSView {
         NSMenu.popUpContextMenu(menu,with:event,for:self)
     }
     override func mouseMoved(with event:NSEvent){
-        hover=convert(event.locationInWindow,from:nil)
+        let old=hover;hover=convert(event.locationInWindow,from:nil)
         if hover.y<38 && hover.x>150 && hover.x<276 {NSCursor.openHand.set()}else{NSCursor.pointingHand.set()}
-        needsDisplay=true
+        func crossed(_ r:R)->Bool{r.contains(old) != r.contains(hover)}
+        let cy:CGFloat=capacity==0 ? 51:(bounds.height+18)/2
+        if [eye,update,back,forward,launch].contains(where:crossed) || chips.contains(where:crossed)
+          || (0..<capacity).contains(where:{crossed(row($0))})
+          || (needsConnection && crossed(R(x:101,y:cy-14,width:150,height:28))){needsDisplay=true}
     }
     override func mouseExited(with event:NSEvent){hover=CGPoint(x:-20,y:-20);NSCursor.arrow.set();needsDisplay=true}
     private var lastTime=""

@@ -4,6 +4,8 @@ import QuartzCore
 // The notch really covers the middle; the cat ducks behind it to switch sides.
 final class Peek:NSView {
  var action:(()->Void)?
+ var context:((NSEvent)->Void)?
+ override func rightMouseDown(with event:NSEvent){context?(event)}
  let wing:CGFloat=40
  var wingMargin:CGFloat=0
  var quiet=false
@@ -139,14 +141,27 @@ final class Peek:NSView {
  private var restingLeft=true
  private var acting=false
  private var music=false
- func setMusic(_ value:Bool){
-  guard music != value else{return}
-  music=value
+ private var album:NSImage?
+ private func albumLayer(_ note:CALayer){
+  note.sublayers?.filter{$0.name=="album"}.forEach{$0.removeFromSuperlayer()}
+  note.sublayers?.forEach{$0.isHidden=album != nil}
+  guard let image=album?.cgImage(forProposedRect:nil,context:nil,hints:nil) else{return}
+  let tile=CALayer();tile.name="album";tile.contents=image;tile.contentsScale=2
+  let side=min(20,max(14,bounds.height-10))
+  tile.frame=CGRect(x:-side/2,y:-side/2,width:side,height:side)
+  tile.contentsGravity = .resizeAspectFill;tile.masksToBounds=true
+  tile.cornerRadius=5;tile.cornerCurve = .continuous
+  tile.borderColor=NSColor.white.withAlphaComponent(0.22).cgColor;tile.borderWidth=0.5
+  note.addSublayer(tile)
+ }
+ func setMusic(_ value:Bool,cover:NSImage?=nil){
+  guard music != value || album !== cover else{return}
+  music=value;album=value ? cover:nil
   CATransaction.begin();CATransaction.setDisableActions(true)
   for wing in layer?.sublayers ?? [] where wing.name=="ear"{
    for child in wing.sublayers ?? []{
     if child.name=="companion" {child.isHidden=value}
-    if child.name=="music" {child.isHidden = !value}
+    if child.name=="music" {child.isHidden = !value;albumLayer(child)}
    }
   }
   CATransaction.commit()
@@ -261,6 +276,7 @@ final class Peek:NSView {
    glyph.contentsScale=2;note.addSublayer(glyph);wrap.addSublayer(note)
    track(note,"opacity",[(0,0),(5.75,0),(6.08,1),(11.5,1),(11.78,0),(12,0)],shift)
    musicMotion(musicalStyle,note,mid,d,shift)
+   albumLayer(note)
    let paw=CALayer();paw.position=CGPoint(x:base,y:mid);paw.opacity=leads ? 0:1;companion.addSublayer(paw)
    for (i,x) in [-6.0,0.0,6.0].enumerated(){
     let toe=oval(paw,x, i==1 ? -4 : -2,3.7,4.5,.white);toe.setAffineTransform(CGAffineTransform(rotationAngle:x/16))

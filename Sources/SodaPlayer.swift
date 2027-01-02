@@ -10,11 +10,15 @@ final class SodaPlayer {
  private var root:AXUIElement?
  private var pid:pid_t = -1
  private var changed=false
- private var main:AXUIElement?
  private var lastURL:URL?
  private var art:Data?
  private var lastAttempt=Date.distantPast
  private var task:URLSessionDataTask?
+ private var requestID:UUID?
+ private var snapshot:Song?
+ private var lastSeen=Date.distantPast
+ // Set at launch. Each completion is delivered on the main queue.
+ var artworkReady:((URL,Data)->Void)?
  private let lock=NSLock()
  private lazy var session:URLSession={
   let config=URLSessionConfiguration.ephemeral
@@ -55,8 +59,9 @@ final class SodaPlayer {
  }
  func reset(){
   if let root=root,changed{_=AXUIElementSetAttributeValue(root,"AXManualAccessibility" as CFString,kCFBooleanFalse)}
-  main=nil;self.root=nil;changed=false;pid = -1
-  lock.lock();task?.cancel();task=nil;lastURL=nil;art=nil;lock.unlock()
+  self.root=nil;changed=false;pid = -1
+  snapshot=nil;lastSeen = .distantPast
+  lock.lock();task?.cancel();task=nil;requestID=nil;lastURL=nil;art=nil;lock.unlock()
  }
  private func nodes()->(AXUIElement,AXUIElement)?{
   guard AXIsProcessTrusted(),let player=NSRunningApplication.runningApplications(withBundleIdentifier:Self.id).first(where:{!$0.isTerminated}) else{return nil}
@@ -68,12 +73,12 @@ final class SodaPlayer {
    }
   }
   guard let e=root else{return nil}
-  if let main=main,let bottom=children(main).first(where:{has($0,"bottom-player")}){return (main,bottom)}
-  main=nil
+  // Electron can keep the old AX subtree readable after replacing the bar.
+  // Resolve the visible controls from the current windows on every read.
   guard let windows=attr(e,"AXWindows") as? [AXUIElement] else{return nil}
   for w in windows.prefix(3){
    if let container=find(w,"main",depth:12,limit:45),let bottom=children(container).first(where:{has($0,"bottom-player")}){
-    main=container;return (container,bottom)
+    return (container,bottom)
    }
   }
   return nil
@@ -82,17 +87,27 @@ final class SodaPlayer {
   guard let url=url, url.scheme=="https",let h=url.host?.lowercased(),url.user==nil,url.password==nil,url.port==nil,
         ["douyinpic.com","byteimg.com","douyinpic.com.cn","bytecdn.cn"].contains(where:{h.hasSuffix("."+$0)}) else{return nil}
   lock.lock();defer{lock.unlock()}
-  if lastURL == url && (art != nil || task != nil || Date().timeIntervalSince(lastAttempt)<30){return art}
+  if lastURL == url && (art != nil || task != nil || Date().timeIntervalSince(lastAttempt)<5){return art}
   lastAttempt=Date();lastURL=url;task?.cancel();art=nil
+  let id=UUID();requestID=id
   task=session.dataTask(with:url){[weak self] data,response,_ in
    guard let self=self else{return}
-   defer{self.lock.lock();if self.lastURL==url{self.task=nil};self.lock.unlock()}
+   defer{self.lock.lock();if self.requestID==id{self.task=nil};self.lock.unlock()}
    guard let data=data,data.count<5*1024*1024,(response as? HTTPURLResponse)?.statusCode==200,
     response?.mimeType?.hasPrefix("image/")==true,
     let source=CGImageSourceCreateWithData(data as CFData,nil),
     let bitmap=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:196,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else{return}
    let small=NSBitmapImageRep(cgImage:bitmap).representation(using:.png,properties:[:])
-   self.lock.lock();if self.lastURL==url{self.art=small};self.lock.unlock()
+   guard let small=small else{return}
+   self.lock.lock()
+   guard self.requestID==id else{self.lock.unlock();return}
+   self.art=small
+   self.lock.unlock()
+   DispatchQueue.main.async{[weak self] in
+    guard let self else{return}
+    self.lock.lock();let fresh=self.requestID==id;self.lock.unlock()
+    if fresh{self.artworkReady?(url,small)}
+   }
   }
   task?.resume()
   return nil
@@ -111,8 +126,20 @@ final class SodaPlayer {
   let error=AXUIElementPerformAction(keys[i],kAXPressAction as CFString)
   return error == .success || error == .cannotComplete
  }
- func read(_ base:Song)->Song{
-  guard let (container,bottom)=nodes() else{return base}
+ func visibleWindow()->Bool{
+  guard let p=NSRunningApplication.runningApplications(withBundleIdentifier:Self.id).first,
+   !p.isHidden,let w=(attr(AXUIElementCreateApplication(p.processIdentifier),"AXWindows") as? [AXUIElement])?.first else{return false}
+  return attr(w,"AXMinimized") as? Bool == false
+ }
+ func read(_ base:Song,expanded:Bool=true,fetchArtwork:Bool=true)->Song{
+  guard base.playing,base.source=="汽水音乐",AXIsProcessTrusted() else{return base}
+  // Ignore brief gaps while Electron rebuilds its playback bar.
+  func fallback()->Song{
+   guard let old=snapshot,old.playing,Date().timeIntervalSince(lastSeen)<2,
+         base.title.isEmpty,old.position(at:Date()) != old.duration || old.duration==nil else{return base}
+   return old
+  }
+  guard let (container,bottom)=nodes() else{return fallback()}
   let childrenOfBottom=children(bottom)
   var song=base
   let controls=buttons(bottom)
@@ -120,17 +147,17 @@ final class SodaPlayer {
    for key in ["AXDescription","AXTitle","AXHelp"]{
     if let label=attr(controls[1],key) as? String,
        ["播放","继续播放","play","resume"].contains(label.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()){
-     return base.frozen(at:Date())
+     snapshot=nil;return base.frozen(at:Date())
     }
    }
   }
-  if let indicator=find(bottom,"indicator",depth:4,limit:100),let value=text(indicator){
+  if expanded,let indicator=find(bottom,"indicator",depth:4,limit:100),let value=text(indicator){
    let parts=value.components(separatedBy:"/")
    if parts.count==2,let a=Self.seconds(parts[0]),let b=Self.seconds(parts[1]),b>0,a<=b{
     song.elapsed=a;song.duration=b;song.sampled=Date()
    }
   }
-  if song.duration==nil,let slider=find(bottom,"slider-track",depth:2,limit:20),
+  if expanded,song.duration==nil,let slider=find(bottom,"slider-track",depth:2,limit:20),
      let fill=children(slider).first(where:{has($0,"slider-fill")}){
    func span(_ e:AXUIElement)->Double{
     var size=CGSize.zero
@@ -150,11 +177,18 @@ final class SodaPlayer {
    if song.title != title {song.artwork=nil;song.lyric=nil}
    song.title=title;song.artist=artist ?? ""
   }
+  if song.title.isEmpty{return fallback()}
   if let cover=find(mainInfo,"real-image",depth:5,limit:60),has(cover,"visible"),let url=attr(cover,"AXURL") as? URL{
-   song.artwork=artwork(url) ?? song.artwork
+   song.coverURL=url
+   if fetchArtwork{song.artwork=artwork(url) ?? song.artwork}
+  }
+  else if let old=snapshot,old.title==song.title,old.artist==song.artist,Date().timeIntervalSince(lastSeen)<8{
+   song.artwork=song.artwork ?? old.artwork
+   song.coverURL=old.coverURL
   }
   song.lyric=nil
-  if let lyrics=find(source,"lyrics-container",depth:3,limit:45),
+  snapshot=song;lastSeen=Date()
+  if expanded,let lyrics=find(source,"lyrics-container",depth:3,limit:45),
    let view=children(lyrics).first(where:{has($0,"lyrics-view")}),
    let scroll=children(view).first(where:{has($0,"scroller")}){
     for c in children(scroll).prefix(320){

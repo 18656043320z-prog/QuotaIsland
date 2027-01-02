@@ -76,21 +76,49 @@ private final class QuotaFiles:@unchecked Sendable {
  guard let h=try? FileHandle(forReadingFrom:url) else {return nil}
  defer{try? h.close()}
  guard let n=try? h.seekToEnd() else {return nil}
- try? h.seek(toOffset:n>1048576 ? n-1048576 : 0)
- guard let data=try? h.read(upToCount:1048576) else {return nil}
- for line in data.split(separator:10).reversed() where line.count<65536 && line.range(of:key) != nil {
- guard let obj=(try? JSONSerialization.jsonObject(with:line)) as? Obj,obj["type"] as? String=="event_msg",let ts=obj["timestamp"] as? String,let dt=iso.date(from:ts) ?? ISO8601DateFormatter().date(from:ts),let p=obj["payload"] as? Obj,p["type"] as? String=="token_count",let r=p["rate_limits"] as? Obj,r["limit_id"] as? String=="codex" else{continue}
- var a=Snapshot(time:dt)
- for key in ["primary","secondary"]{
- guard let x=r[key] as? Obj,let used=x["used_percent"] as? Double,used>=0,let min=x["window_minutes"] as? Int else{continue}
- let label=min%1440==0 ? "\(min/1440) 天" : min%60==0 ? "\(min/60) 小时" : "\(min) 分钟"
- a.rows.append(Meter(label:label,used:used,reset:(x["resets_at"] as? Double).map{Date(timeIntervalSince1970:$0)}))
- }
- if !a.rows.isEmpty{
-  let plan=r["plan_type"] as? String ?? ""
-  a.shared=["pro","prolite","promax"].contains(plan) && a.rows.count==1 && a.primary?.label=="7 天"
-  return a
- }
+ // Walk the same final MiB from the end. Most polls stop in the first
+ // block. Keep at most one incomplete line across block boundaries.
+ let lower=n>1048576 ? n-1048576 : 0
+ var end=n,tail=Data()
+ while end>lower{
+  let count=Int(min(end-lower,65536))
+  end-=UInt64(count)
+  guard (try? h.seek(toOffset:end)) != nil,var data=try? h.read(upToCount:count),data.count==count else{return nil}
+  data.append(tail)
+  let found:Snapshot?=autoreleasepool{
+   var right=data.endIndex
+   while right>0 {
+    let split=data[..<right].lastIndex(of:10)
+    let left=split.map{$0+1} ?? 0
+    if split==nil && end>lower{
+     tail=Data(data.prefix(min(right,65536)))
+     break
+    }
+    let line=data[left..<right]
+    right=split ?? 0
+    if right==0{tail.removeAll(keepingCapacity:false)}
+    guard line.count<65536,line.range(of:key) != nil else{continue}
+    guard let obj=(try? JSONSerialization.jsonObject(with:line)) as? Obj,
+          obj["type"] as? String=="event_msg",let ts=obj["timestamp"] as? String,
+          let dt=iso.date(from:ts) ?? ISO8601DateFormatter().date(from:ts),
+          let p=obj["payload"] as? Obj,p["type"] as? String=="token_count",
+          let r=p["rate_limits"] as? Obj,r["limit_id"] as? String=="codex" else{continue}
+    var a=Snapshot(time:dt)
+    for key in ["primary","secondary"]{
+     guard let x=r[key] as? Obj,let used=x["used_percent"] as? Double,used>=0,
+           let min=x["window_minutes"] as? Int else{continue}
+     let label=min%1440==0 ? "\(min/1440) 天" : min%60==0 ? "\(min/60) 小时" : "\(min) 分钟"
+     a.rows.append(Meter(label:label,used:used,reset:(x["resets_at"] as? Double).map{Date(timeIntervalSince1970:$0)}))
+    }
+    if !a.rows.isEmpty{
+     let plan=r["plan_type"] as? String ?? ""
+     a.shared=["pro","prolite","promax"].contains(plan) && a.rows.count==1 && a.primary?.label=="7 天"
+     return a
+    }
+   }
+   return nil
+  }
+  if let sample=found{return sample}
  }
  return Snapshot()
  }

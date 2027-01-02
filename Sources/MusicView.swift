@@ -30,7 +30,7 @@ final class MusicStrip:NSView {
  var dragTime:Double?
  var hint:String?
  var hintToken=0
- var grant:Bool{!testing && song?.source=="汽水音乐" && !AXIsProcessTrusted()}
+ var grant:Bool{!testing && song?.source=="汽水音乐" && song?.title.isEmpty==true && !AXIsProcessTrusted()}
  enum ProgressStyle:String,CaseIterable {case wave="声波",ticks="刻度",line="细线"}
  var style=ProgressStyle(rawValue:UserDefaults.standard.string(forKey:"progressStyle") ?? "") ?? .wave
  let art=R(x:20,y:7,width:42,height:42)
@@ -59,7 +59,7 @@ final class MusicStrip:NSView {
   }
   return ["上一首",song?.playing==true ? "暂停":"继续播放","下一首",grant ? "允许辅助功能以读取汽水播放栏":"打开播放器","拖动调整进度"][n]
  }
- override func mouseMoved(with e:NSEvent){hover=hit(convert(e.locationInWindow,from:nil));if hover==4{NSCursor.resizeLeftRight.set()}else if hover>=0 && hover != 5{NSCursor.pointingHand.set()}else{NSCursor.arrow.set()};needsDisplay=true}
+ override func mouseMoved(with e:NSEvent){let old=hover;hover=hit(convert(e.locationInWindow,from:nil));if hover==4{NSCursor.resizeLeftRight.set()}else if hover>=0 && hover != 5{NSCursor.pointingHand.set()}else{NSCursor.arrow.set()};if old != hover{needsDisplay=true}}
  override func mouseExited(with e:NSEvent){hover = -1;NSCursor.arrow.set();needsDisplay=true}
  func secondsAt(_ pt:CGPoint)->Double{
   let progress=max(0,min(1,(pt.x-seekRect.minX)/seekRect.width))

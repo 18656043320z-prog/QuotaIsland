@@ -1,5 +1,8 @@
 import AppKit
 import ApplicationServices
+import os
+
+private let playbackLog=Logger(subsystem:"local.community.QuotaIsland",category:"Playback")
 
 final class IslandPanel:NSPanel{
  var takesFocus=false
@@ -33,11 +36,15 @@ let args=CommandLine.arguments
 let testing=false
 final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
  let motion=IslandMotion()
- let playback=DispatchQueue(label:"local.community.QuotaIsland.player",qos:.userInitiated)
+ let cleaning=KeyboardCleaning()
+ let playback=DispatchQueue(label:"local.community.QuotaIsland.player",qos:.userInitiated,autoreleaseFrequency:.workItem)
  var actionBusy=false
  var reflow:Timer?
  var playerHeight:CGFloat=0
- var resetSoda:DispatchWorkItem?
+ var sodaActive=false
+ var refreshPending=false
+ var retriedSoda=false
+ var retrySoda:DispatchWorkItem?
  let body=panelForIsland(265,32)
  let shell=IslandContainer(),surface=NotchSurface(),viewport=IslandContainer()
  let topEdge=NSView(frame:.zero)
@@ -103,7 +110,10 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   weather.isHidden = !weatherShown;weatherBlur.isHidden = !weatherShown
   widget.needsDisplay=true
  }
- @objc func weatherOnWake(_ n:Notification){refreshDesktop()}
+ @objc func weatherOnWake(_ n:Notification){refreshDesktop();checkSong()}
+ @objc func playbackWillSleep(_ n:Notification){
+  playback.async{SodaFeed.shared.stop()}
+ }
  func refreshDesktop(){
   if deskShown && duetShown{duet.refresh(true)}else{duet.reset()}
   shelf.live(deskShown && shelfShown)
@@ -123,7 +133,7 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   widget.board=board;widget.open={[weak self] p in self?.show(p)}
   widget.memoryAction={[weak self] p in
    guard let self=self else{return}
-   self.tab.respond();self.resetSoda?.cancel();self.board.allowsImport=true
+   self.tab.respond();self.board.allowsImport=true
    self.board.openMemory(p)
    if !self.motion.open{self.transition(true)}else{self.body.makeKeyAndOrderFront(nil)}
    self.checkSong()
@@ -136,15 +146,28 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   let current=musicEnabled && song?.playing==true ? song:nil
   if current==nil && strip.song==nil{return}
   let old=strip.wantedHeight
+  let switched=strip.song?.title != current?.title || strip.song?.artist != current?.artist || strip.song?.source != current?.source
+  let artChanged=strip.song?.artwork != current?.artwork
   strip.song=current;strip.isHidden=current==nil
-  tab.setMusic(current?.playing==true)
+  tab.setMusic(current?.playing==true,cover:strip.cover)
+  if switched || artChanged {
+   playbackLog.debug("refresh collapsed=\(!self.motion.open) changed=\(switched) title=\(!(current?.title.isEmpty ?? true)) image=\(self.strip.cover != nil) artChanged=\(artChanged)")
+  }
+  let title=current.map{[$0.title,$0.artist].filter{!$0.isEmpty}.joined(separator:" · ")} ?? ""
+  let tip=title.isEmpty ? nil:title
+  if tab.toolTip != tip{tab.toolTip=tip}
   if old != strip.wantedHeight {
    board.needsDisplay=true;updatePlayerSize()
   }
  }
+ func applyCover(_ url:URL,_ bytes:Data){
+  guard musicEnabled,var track=strip.song,track.playing,track.source=="汽水音乐",
+        track.coverURL==url,track.artwork != bytes else{return}
+  track.artwork=bytes;music(track)
+ }
  func revealPlayer(){
   guard let track=strip.song else{return}
-  if track.source=="汽水音乐" && !AXIsProcessTrusted(){
+  if track.source=="汽水音乐" && track.title.isEmpty && !AXIsProcessTrusted(){
    let key=kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
    _=AXIsProcessTrustedWithOptions([key:true] as CFDictionary)
    strip.notice("在辅助功能中允许额度岛")
@@ -157,7 +180,7 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   guard !testing,let track=strip.song,!actionBusy else{return}
   actionBusy=true
   playback.async {
-   let direct=track.source=="汽水音乐" && SodaPlayer.shared.press(key)
+   let direct=track.source=="汽水音乐" && (SodaFeed.shared.control(key) || SodaPlayer.shared.press(key))
    let ok=direct || musicCommand(key,song:track)
    DispatchQueue.main.async {
     self.actionBusy=false
@@ -166,22 +189,43 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
    }
   }
  }
- func checkSong(){
-  guard !polling && musicEnabled && !testing else{return}
+ @objc func playerActivated(_ n:Notification){
+  guard (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier==SodaPlayer.id else{return}
+  retriedSoda=false
+  checkSong()
+ }
+ func clearSoda(){
+  retrySoda?.cancel();retrySoda=nil;retriedSoda=false
+  guard sodaActive else{return}
+  sodaActive=false
+  playback.async{SodaPlayer.shared.reset()}
+ }
+ func checkSong(periodic:Bool=false){
+  guard musicEnabled && !testing else{return}
+  if polling {if !periodic{refreshPending=true};return}
   polling=true
   let detail=motion.open
-  playback.async {
-   var s=nowPlaying()
-   if detail,let song=s,song.playing,song.source=="汽水音乐"{s=SodaPlayer.shared.read(song)}
-   let received=s
+  playback.async { [self] in
+   let received=nowPlaying(expanded:detail)
    DispatchQueue.main.async {
     self.polling=false
-    if self.motion.open != detail {self.checkSong();return}
-    self.music(received)
-    if detail,received?.playing==true,received?.source=="汽水音乐",!AXIsProcessTrusted(),!UserDefaults.standard.bool(forKey:"askedForSodaBar"){
-     UserDefaults.standard.set(true,forKey:"askedForSodaBar")
-     self.revealPlayer()
+    let requested=self.refreshPending
+    self.refreshPending=false
+    if received?.source=="汽水音乐"{self.sodaActive=true}
+    guard self.musicEnabled else{self.clearSoda();return}
+    let active=received?.source=="汽水音乐" && received?.playing==true
+    if !active{self.clearSoda()}
+    else if received?.title.isEmpty==true && AXIsProcessTrusted() && !self.retriedSoda{
+     self.retriedSoda=true
+     let work=DispatchWorkItem{[weak self] in self?.checkSong()}
+     self.retrySoda=work
+     DispatchQueue.main.asyncAfter(deadline:.now()+0.65,execute:work)
+    }else if received?.title.isEmpty==false{
+     self.retrySoda?.cancel();self.retrySoda=nil;self.retriedSoda=false
     }
+    self.music(received)
+    if requested || self.motion.open != detail {self.checkSong();return}
+
    }
   }
  }
@@ -208,6 +252,8 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   glass.wantsLayer=true
   if let saved=UserDefaults.standard.object(forKey:"islandDensity") as? Double{surface.density=min(1,max(0,saved))}
   topEdge.wantsLayer=true;topEdge.layer?.backgroundColor=NSColor.black.cgColor
+  surface.wantsLayer=true
+  surface.layerContentsRedrawPolicy = .onSetNeedsDisplay
   shell.wantsLayer=true;shell.clipsToBounds=true
   surface.wantsLayer=true;viewport.wantsLayer=true;viewport.clipsToBounds=true
   revealMask.colors=[NSColor.black.cgColor,NSColor.clear.cgColor]
@@ -222,12 +268,21 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   strip.openPlayer={[weak self] in self?.revealPlayer()}
   strip.isHidden=true;strip.install();viewport.addSubview(strip);viewport.addSubview(board);board.setup();desktop()
   tab.action={[weak self] in self?.toggle()}
+  tab.context={[weak self] e in
+   guard let self else{return}
+   let menu=NSMenu()
+   self.addCleaning(to:menu)
+   self.inMenu=true
+   NSMenu.popUpContextMenu(menu,with:e,for:self.tab)
+   self.inMenu=false
+  }
   board.handler={[weak self] id in
    guard let self=self else{return}
    switch id{
    case "open":
     if let p=self.board.selected,p.manual{self.close();NSWorkspace.shared.open(URL(fileURLWithPath:"/Applications/"+p.appName+".app"))}
    case "settings":self.settings()
+   case "cleanKeyboard":self.toggleCleaning()
    case "enterMenu":self.inMenu=true
    case "leaveMenu":self.inMenu=false
    case "unpin":break
@@ -266,8 +321,25 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   strip.style=MusicStrip.ProgressStyle.allCases[item.tag];strip.needsDisplay=true
   if !testing{UserDefaults.standard.set(strip.style.rawValue,forKey:"progressStyle")}
  }
+ func addCleaning(to menu:NSMenu){
+  let item=menu.addItem(withTitle:cleaning.active ? "立即解锁键盘":"清洁键盘 · 连按三次空格解锁",action:#selector(toggleCleaning),keyEquivalent:"")
+  item.image=NSImage(systemSymbolName:cleaning.active ? "lock.open":"keyboard",accessibilityDescription:nil)
+  item.toolTip="连续轻按三次空格解锁，也可用鼠标点解锁。请避开电源键和 Touch ID。"
+  item.target=self
+ }
+ @objc func toggleCleaning(){
+  if cleaning.active {cleaning.stop();return}
+  guard !testing else{return}
+  close()
+  DispatchQueue.main.async{[weak self] in
+   guard let self else{return}
+   self.cleaning.start(anchor:self.anchor)
+  }
+ }
  func settings(){
   let m=NSMenu()
+  addCleaning(to:m)
+  m.addItem(.separator())
   for (id,s) in [(2,deskShown ? "隐藏桌面总览":"显示桌面总览"),(10,duetShown ? "隐藏 Duet 任务":"显示 Duet 任务"),(8,weatherShown ? "隐藏天气":"显示天气"),(9,shelfShown ? "隐藏暂存站":"显示暂存站"),(3,"重置桌面位置"),(4,"背景 · 轻透"),(5,"背景 · 更透明"),(6,"背景 · 深色"),(7,musicEnabled ? "隐藏正在播放":"显示正在播放"),(0,animate ? "暂停小猫动画":"恢复小猫动画"),(1,"退出额度岛")]{
    if [4,7,1].contains(id){m.addItem(.separator())}
    if id==4 {m.addItem(densityControl())}
@@ -314,7 +386,7 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   case 7:
    UserDefaults.standard.set(musicEnabled,forKey:"hideMusic")
    updateMediaCache(musicEnabled)
-   if musicEnabled{checkSong()}else{music(nil);playback.async{SodaPlayer.shared.reset()}}
+   if musicEnabled{checkSong()}else{music(nil);clearSoda();playback.async{SodaFeed.shared.stop()}}
    return
   default:break
   }
@@ -325,15 +397,13 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
   board.pinned=false;board.hovered=NSPoint(x:-5,y:-5)
   board.allowsImport=false;board.memory.pending=nil
   transition(false)
-  resetSoda?.cancel()
-  let work=DispatchWorkItem{SodaPlayer.shared.reset()}
-  resetSoda=work;playback.asyncAfter(deadline:.now()+10,execute:work)
  }
  func toggle(){
+  if cleaning.active{cleaning.stop();return}
   if motion.open{close()}else{show(lastPage)}
  }
  func show(_ page:Product){
-  ticks=0;tab.respond();resetSoda?.cancel();board.memory.sampleHost()
+  ticks=0;tab.respond();board.memory.sampleHost()
   if !testing{board.refresh()}
   board.allowsImport=true;board.select(page)
   if !motion.open {transition(true)}
@@ -352,16 +422,22 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
    self.close()
   }
  }
- func applicationWillTerminate(_ n:Notification){shelf.live(false);playback.sync{SodaPlayer.shared.reset()}}
+ func applicationWillTerminate(_ n:Notification){cleaning.stop();shelf.live(false);playback.sync{SodaFeed.shared.stop();SodaPlayer.shared.reset()}}
  func applicationDidChangeScreenParameters(_ notification:Notification){layout();layoutCards();desk.place()}
  func applicationDidFinishLaunching(_ n:Notification){
   if !testing && NSRunningApplication.runningApplications(withBundleIdentifier:"local.community.QuotaIsland").count>1{NSApp.terminate(nil);return}
   prepare()
   body.orderFrontRegardless()
   if !testing{
+   SodaFeed.shared.configure(on:playback){[weak self] in
+    DispatchQueue.main.async{[weak self] in self?.checkSong()}
+   }
    updateMediaCache(musicEnabled)
+   SodaPlayer.shared.artworkReady={[weak self] url,bytes in self?.applyCover(url,bytes)}
+   NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(playerActivated(_:)),name:NSWorkspace.didActivateApplicationNotification,object:nil)
    if deskShown{desk.orderFrontRegardless();board.refresh()}
    NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(weatherOnWake(_:)),name:NSWorkspace.didWakeNotification,object:nil)
+   NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(playbackWillSleep(_:)),name:NSWorkspace.willSleepNotification,object:nil)
    refreshDesktop();checkSong()
   }
   let t=Timer(timeInterval:1,repeats:true){[weak self] _ in
@@ -373,7 +449,9 @@ final class Island:NSObject,NSApplicationDelegate,NSWindowDelegate{
     self.weatherTicks=0
     if self.desk.isVisible && self.weatherShown{self.weather.feed.refresh()}
    }
-   if self.motion.open || self.ticks%3==0{self.checkSong()}
+   if self.motion.open || self.ticks%3==0 || (self.sodaActive){
+    self.checkSong(periodic:true)
+   }
    if self.motion.open && self.strip.song != nil{self.strip.needsDisplay=true}
    if self.ticks%(self.motion.open ? 10:60)==0 && (self.motion.open || self.desk.isVisible){self.board.refresh()}
    if self.motion.open && self.ticks%5==0 {

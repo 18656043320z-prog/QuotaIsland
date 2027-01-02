@@ -109,10 +109,13 @@ final class ShelfView:NSView,NSDraggingSource {
   notify(ok ? "已复制":imageOnly ? "无法读取图片":"无法复制，请重试")
  }
  override func mouseMoved(with event:NSEvent){
+  let old=hover
   hover=convert(event.locationInWindow,from:nil)
-  if phone != nil{if copyPhone.contains(hover) || stopPhone.contains(hover){NSCursor.pointingHand.set()}else{NSCursor.arrow.set()};needsDisplay=true;return}
+  func crossed(_ r:R)->Bool{r.contains(old) != r.contains(hover)}
+  if phone != nil{if copyPhone.contains(hover) || stopPhone.contains(hover){NSCursor.pointingHand.set()}else{NSCursor.arrow.set()};if crossed(copyPhone) || crossed(stopPhone){needsDisplay=true};return}
   if entry(hover) != nil || (store.entries.isEmpty && dropZone.contains(hover)) || [pasteButton,chat,settings,incomingButton].contains(where:{$0.contains(hover)}) || (pageCount>1 && (previous.contains(hover)||next.contains(hover))){NSCursor.pointingHand.set()}else{NSCursor.openHand.set()}
-  needsDisplay=true
+  if crossed(pasteButton) || crossed(chat) || crossed(settings) || crossed(incomingButton) || crossed(dropZone)
+    || (0..<3).contains(where:{crossed(itemRect($0)) || crossed(phoneButton($0)) || crossed(sendRect($0))}){needsDisplay=true}
  }
  override func mouseExited(with event:NSEvent){hover=CGPoint(x:-10,y:-10);NSCursor.arrow.set();needsDisplay=true}
  override func mouseDown(with event:NSEvent){

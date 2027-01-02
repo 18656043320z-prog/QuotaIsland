@@ -136,20 +136,27 @@ final class Board:NSView {
  var hovered=NSPoint(x:-5,y:-5)
  var hits:[(R,String)]=[]
  var manualLevel=50,resetOn=false
- let slider=NSSlider(value:50,minValue:0,maxValue:100,target:nil,action:nil)
- let picker=NSDatePicker()
- func setup(){
+ // Only a manual edit needs AppKit's date field and slider.
+ private var controlsInstalled=false
+ lazy var slider=NSSlider(value:50,minValue:0,maxValue:100,target:nil,action:nil)
+ lazy var picker=NSDatePicker()
+ private func installControls(){
+  guard !controlsInstalled else{return}
+  controlsInstalled=true
   slider.target=self;slider.action=#selector(changed);slider.isContinuous=true;slider.frame=R(x:58,y:178,width:292,height:25)
   picker.datePickerStyle = .textFieldAndStepper;picker.datePickerElements=[.yearMonthDay,.hourMinute]
   picker.frame=R(x:171,y:222,width:218,height:27)
   picker.locale=Locale(identifier:"zh_CN")
-  addToolTip(R(x:19,y:10,width:301,height:31),owner:self,userData:nil)
   for v in [slider,picker] {v.isHidden=true;addSubview(v)}
+ }
+ func setup(){
+  addToolTip(R(x:19,y:10,width:301,height:31),owner:self,userData:nil)
   addTrackingArea(NSTrackingArea(rect:.zero,options:[.activeAlways,.mouseMoved,.mouseEnteredAndExited,.inVisibleRect],owner:self,userInfo:nil))
  }
  @objc func view(_ view:NSView,stringForToolTip tag:NSView.ToolTipTag,point:NSPoint,userData:UnsafeMutableRawPointer?)->String {
+  if cleaningTab.contains(point){return "清洁键盘 · 连按三次空格解锁"}
   if memoryTab.contains(point){return "查看应用内存排行 · "+(memory.host?.summary ?? "内存占用")}
-  let i=min(Product.allCases.count-1,max(0,Int((point.x-19)/53)))
+  let i=min(Product.allCases.count-1,max(0,Int((point.x-19)/tabStep)))
   return i<pages.count ? pages[i].rawValue:""
  }
  @objc func changed(){manualLevel=Int(slider.doubleValue.rounded());needsDisplay=true}
@@ -157,7 +164,8 @@ final class Board:NSView {
   memory.stop()
   let page:Product?=merged && request == .codex ? .gpt:request
   if let page=page,!testing {UserDefaults.standard.set(page.rawValue,forKey:"lastPage")}
-  pasteMessage="";selected=page;editing=false;slider.isHidden=true;picker.isHidden=true
+  pasteMessage="";selected=page;editing=false
+  if controlsInstalled{slider.isHidden=true;picker.isHidden=true}
   if page != nil{window?.makeFirstResponder(self)}
   if page == .gpt && merged {loadHistory(.codex)}
   if let p=page,!p.manual,p != .ag {loadHistory(p)}
@@ -168,7 +176,7 @@ final class Board:NSView {
   guard !p.manual,p != .ag,!scanning.contains(p) else{return}
   scanning.insert(p)
   DispatchQueue.global(qos:.utility).async{
-   let h=loadActivity(p.rawValue)
+   let h=autoreleasepool{loadActivity(p.rawValue)}
    DispatchQueue.main.async{ self.history[p]=h;self.scanning.remove(p);self.needsDisplay=true }
   }
  }
@@ -178,7 +186,7 @@ final class Board:NSView {
   if let p=selected{loadHistory(p == .gpt && merged ? .codex:p)}
 
   DispatchQueue.global(qos:.utility).async{
-   let a=claude(),b=codex()
+   let (a,b)=autoreleasepool{(claude(),codex())}
    DispatchQueue.main.async{
     for p in Product.allCases where p.manual{self.samples[p]=p.saved()};self.samples[.claude]=a;self.samples[.codex]=b;self.loading=false;self.date=Date();self.useShared();self.needsDisplay=true
    }
@@ -212,13 +220,14 @@ final class Board:NSView {
  }
  func chrome(){
   for (i,p) in pages.enumerated(){
-   let x=CGFloat(19+i*53)
+   let x=19+CGFloat(i)*tabStep
    let r=R(x:x,y:10,width:37,height:31)
    let over=hit(r,p.rawValue)
    if selected==p || over {box(r,12,white(selected==p ? 0.21:0.11))}
    logo(p,x+8.5,15.5,20)
   }
   memoryTabDraw()
+  button("keyboard",cleaningTab.midX,cleaningTab.midY,"cleanKeyboard")
   button(pinned ? "pin.fill":"pin",343,25,"pin",active:pinned)
   button("chevron.up",378,25,"close")
   line(51)
@@ -308,13 +317,21 @@ final class Board:NSView {
   }
  }
  override func draw(_ dirtyRect:NSRect){
-  hits.removeAll()
+  showingChart=false;hits.removeAll(keepingCapacity:true)
   NSGraphicsContext.saveGraphicsState()
   chrome()
   if memory.visible{memoryView()}else if let p=selected{detail(p)}
   NSGraphicsContext.restoreGraphicsState()
  }
+ private var showingChart=false
+ private var chartKeys=[(Date,String)]()
+ private var chartCalendar:Calendar?
+ private func chartFocus(_ point:CGPoint)->Int{
+  guard showingChart,R(x:20,y:233,width:368,height:64).contains(point) else{return -1}
+  return min(range-1,Int((point.x-20)/(368/CGFloat(range))))
+ }
  func chart(_ p:Product){
+  showingChart=true
   let hist=history[p] ?? Activity()
   let isClaude=p == .claude
   text(isClaude ? "周额度已用比例":"Codex Token 用量",20,207,13,light,.semibold)
@@ -325,17 +342,21 @@ final class Board:NSView {
    if range==n || over{box(r,13,white(range==n ? 0.17:0.08))}
    text("\(n) 天",x+22,208,11,range==n ? light:quiet,.medium,.center)
   }
-  let day=Calendar.current.startOfDay(for:Date())
-  let fmt=DateFormatter();fmt.locale=Locale(identifier:"en_US_POSIX");fmt.dateFormat="yyyy-MM-dd"
-  let values:[(Date,Double?)]=(0..<range).map{ i in
-   let d=Calendar.current.date(byAdding:.day,value:i-range+1,to:day)!
-   return (d,hist.days[fmt.string(from:d)])
+  // Keep a single axis. Values still come from the latest activity snapshot.
+  let cal=Calendar.current,day=cal.startOfDay(for:Date())
+  if chartKeys.count != range || chartKeys.last?.0 != day || cal != chartCalendar{
+   chartCalendar=cal
+   let fmt=DateFormatter();fmt.locale=Locale(identifier:"en_US_POSIX");fmt.dateFormat="yyyy-MM-dd"
+   chartKeys=(0..<range).map{ i in
+    let d=cal.date(byAdding:.day,value:i-range+1,to:day)!
+    return (d,fmt.string(from:d))
+   }
   }
+  let values=chartKeys.map{($0.0,hist.days[$0.1])}
   let vals=values.compactMap{$0.1}
   let peak=isClaude ? 100:max(1,vals.max() ?? 1)
   let dx=CGFloat(368)/CGFloat(range)
-  let region=R(x:20,y:233,width:368,height:64)
-  let focus=region.contains(hovered) ? min(range-1,Int((hovered.x-20)/dx)) : -1
+  let focus=chartFocus(hovered)
   // Keep one day per column. Each stack has five levels; brightness preserves fractions.
   for (i,entry) in values.enumerated(){
    let x=20+CGFloat(i)*dx
@@ -373,9 +394,10 @@ final class Board:NSView {
   }else{super.scrollWheel(with:event)}
  }
  override func mouseMoved(with event:NSEvent){
+  let old=hovered
   hovered=convert(event.locationInWindow,from:nil)
   if hits.contains(where:{$0.0.contains(hovered)}){NSCursor.pointingHand.set()}else{NSCursor.arrow.set()}
-  needsDisplay=true
+  if chartFocus(old) != chartFocus(hovered) || hits.contains(where:{$0.0.contains(old) != $0.0.contains(hovered)}){needsDisplay=true}
  }
  override func mouseExited(with event:NSEvent){hovered=NSPoint(x:-5,y:-5);needsDisplay=true;NSCursor.arrow.set()}
  override func mouseDown(with e:NSEvent){
@@ -396,6 +418,7 @@ final class Board:NSView {
   case "edit":
    guard let p=selected,p.manual else{return}
    let m=samples[p]?.primary
+   installControls()
    manualLevel=Int(m?.left ?? 50);slider.integerValue=manualLevel;slider.trackFillColor = .white
    resetOn=m?.reset != nil && m?.expired==false
    picker.dateValue=resetOn ? m!.reset! : Date().addingTimeInterval(86400)

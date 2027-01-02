@@ -13,7 +13,9 @@ final class NotchSurface:NSView {
  var density:CGFloat = 0.4
  var reduceTransparency:Bool{NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency}
  var blurStrength:CGFloat{reduceTransparency ? 1 : 0.72+0.28*density}
+ var drawingSize:CGSize?
  func contour()->NSBezierPath{
+  let bounds=R(origin:.zero,size:drawingSize ?? self.bounds.size)
   let w=bounds.width,h=bounds.height,s=shoulder,r=corner
   let path=NSBezierPath()
   path.move(to:.zero)
@@ -28,6 +30,7 @@ final class NotchSurface:NSView {
   path.close();return path
  }
  override func draw(_ dirty:R){
+  let bounds=R(origin:.zero,size:drawingSize ?? self.bounds.size)
   NSGraphicsContext.saveGraphicsState()
   defer{NSGraphicsContext.restoreGraphicsState()}
   let shape=contour()
@@ -96,8 +99,8 @@ extension Island {
    guard let self=self else{t.invalidate();return}
    let u=min(1,(CACurrentMediaTime()-start)/0.24)
    self.playerHeight=round(from+(to-from)*u*u*(3-2*u))
-   self.arrangeBody(self.motion.displayed)
    if u==1{self.reflow=nil;t.invalidate()}
+   self.arrangeBody(self.motion.displayed)
   }
   reflow=t;RunLoop.main.add(t,forMode:.common)
  }
@@ -118,7 +121,14 @@ extension Island {
   defer{CATransaction.commit()}
   if body.frame != frame{body.setFrame(frame,display:false)}
   let full=R(origin:.zero,size:frame.size)
-  surface.frame=full;surface.band=band;surface.corner=radius;surface.shoulder=inset;surface.needsDisplay=true
+  // Keep a single backing size while the contour and hit window follow the spring.
+  let canvas=R(x:0,y:0,width:fullWidth+24,height:band+height+56+8)
+  let backing=(p>0 && (motion.timer != nil || reflow != nil)) ? canvas:full
+  if surface.frame != backing || surface.drawingSize != full.size || surface.band != band ||
+     surface.corner != radius || surface.shoulder != inset {
+   surface.frame=backing;surface.drawingSize=full.size
+   surface.band=band;surface.corner=radius;surface.shoulder=inset;surface.needsDisplay=true
+  }
   // Use a separate opaque layer over the first row. The WindowServer can
   // exclude that row when it belongs only to the antialiased shoulder path.
   topEdge.frame=R(x:2,y:0,width:widthNow-4,height:1)
@@ -148,7 +158,7 @@ extension Island {
    viewport.alphaValue=opacity
   }
   if p==0{viewport.alphaValue=0}
-  body.contentView?.needsDisplay=true
+  // The shell has no content of its own. AppKit invalidates each changed child.
  }
  func transition(_ open:Bool){
   let animated = !testing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -166,6 +176,12 @@ extension Island {
     self.board.select(nil)
     if self.body.isKeyWindow{self.body.resignKey()}
     self.body.takesFocus=false
+    // Return unused allocator pages after a burst of interaction, never mid-animation.
+    let generation=self.motion.generation
+    DispatchQueue.main.asyncAfter(deadline:.now()+0.9){[weak self] in
+     guard let self=self,!self.motion.open,self.motion.generation==generation else{return}
+     DispatchQueue.global(qos:.background).async{_ = malloc_zone_pressure_relief(nil,0)}
+    }
    }
    self.body.invalidateShadow()
   })

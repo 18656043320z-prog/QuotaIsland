@@ -68,9 +68,9 @@ final class Overview:NSView{
   if let w=window,!testing{UserDefaults.standard.set(NSStringFromPoint(w.frame.origin),forKey:"widgetPosition");UserDefaults.standard.set(w.frame.maxY,forKey:"widgetTop")}
  }
  override func mouseMoved(with e:NSEvent){
-  hover=convert(e.locationInWindow,from:nil)
+  let old=hover;hover=convert(e.locationInWindow,from:nil)
   if product(hover) != nil || hover.x>310{NSCursor.pointingHand.set()}else{NSCursor.openHand.set()}
-  needsDisplay=true
+  if product(old) != product(hover) || (old.x>=310) != (hover.x>=310){needsDisplay=true}
  }
  override func mouseExited(with e:NSEvent){hover=CGPoint(x:-10,y:-10);NSCursor.arrow.set();needsDisplay=true}
  override func draw(_ rect:R){
